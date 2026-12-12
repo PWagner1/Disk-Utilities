@@ -284,9 +284,10 @@ public sealed partial class MainWindow : Window
 
     private void HandlesList_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        var hasSelection = HandlesList.SelectedItems.Count > 0;
-        CloseHandleButton.IsEnabled = hasSelection;
-        EndProcessButton.IsEnabled = HandlesList.SelectedItems.Count == 1;
+        var selected = HandlesList.SelectedItems.OfType<HandleInfo>().ToList();
+        // Restart Manager results have HandleValue 0 — only End process applies.
+        CloseHandleButton.IsEnabled = selected.Any(h => h.HandleValue != 0);
+        EndProcessButton.IsEnabled = selected.Count == 1;
     }
 
     private async void CloseHandleButton_Click(object sender, RoutedEventArgs e)

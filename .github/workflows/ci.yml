@@ -9,6 +9,7 @@ on:
 jobs:
   build-and-test:
     runs-on: windows-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -29,4 +30,4 @@ jobs:
         run: dotnet build "Source/Disk Utilities.sln" -c ${{ matrix.configuration }} -p:Platform=x64 -m:1 --verbosity minimal
 
       - name: Test
-        run: dotnet test "Source/DiskUtilities.Tests/DiskUtilities.Tests.csproj" -c ${{ matrix.configuration }} -p:Platform=x64 -m:1 --no-build --verbosity minimal
+        run: dotnet test "Source/DiskUtilities.Tests/DiskUtilities.Tests.csproj" -c ${{ matrix.configuration }} -p:Platform=x64 -m:1 --no-build --blame-hang-timeout 2m --logger "console;verbosity=normal"

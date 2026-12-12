@@ -1,21 +1,31 @@
+using System.Security.Principal;
 using System.Text;
 
 namespace HandleFinder.Services;
 
 /// <summary>
-/// Enumerates handles held by processes that reference a given file or directory path.
-/// Uses NtQuerySystemInformation and NtQueryObject to find locking processes.
+/// Finds processes locking a file or directory.
+/// Prefers the Windows Restart Manager API for individual files (fast), and falls back to
+/// system handle table enumeration for folders/drives or when Restart Manager finds nothing.
 /// </summary>
 public sealed class HandleService
 {
     private const int SystemExtendedHandleInformation = 64;
     private const uint STATUS_INFO_LENGTH_MISMATCH = 0xC0000004;
-    private const uint STATUS_SUCCESS = 0;
     private const uint DUPLICATE_SAME_ACCESS = 0x00000002;
     private const uint DUPLICATE_CLOSE_SOURCE = 0x00000001;
     private const uint FILE_NAME_NORMALIZED = 0x1;
     private const uint PROCESS_DUP_HANDLE = 0x0040;
     private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    private const uint TOKEN_ADJUST_PRIVILEGES = 0x0020;
+    private const uint TOKEN_QUERY = 0x0008;
+    private const uint SE_PRIVILEGE_ENABLED = 0x00000002;
+    private const int ErrorMoreData = 234;
+    private const int PathLookupTimeoutMs = 50;
+
+    private static readonly object PrivilegeLock = new();
+    private static bool _triedEnableDebugPrivilege;
+    private static readonly ushort[] FallbackFileObjectTypeIndices = [28, 34, 37, 40, 36, 35, 31, 30, 29, 27];
 
     [DllImport("ntdll.dll")]
     private static extern int NtQuerySystemInformation(
@@ -51,7 +61,61 @@ public sealed class HandleService
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern nint GetCurrentProcess();
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool OpenProcessToken(nint processHandle, uint desiredAccess, out nint tokenHandle);
+
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool LookupPrivilegeValue(string? lpSystemName, string lpName, out Luid lpLuid);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool AdjustTokenPrivileges(
+        nint tokenHandle,
+        bool disableAllPrivileges,
+        ref TokenPrivileges newState,
+        uint bufferLength,
+        nint previousState,
+        nint returnLength);
+
+    [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
+    private static extern int RmStartSession(out uint pSessionHandle, int dwSessionFlags, string strSessionKey);
+
+    [DllImport("rstrtmgr.dll")]
+    private static extern int RmEndSession(uint pSessionHandle);
+
+    [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
+    private static extern int RmRegisterResources(
+        uint pSessionHandle,
+        uint nFiles,
+        string[]? rgsFilenames,
+        uint nApplications,
+        nint rgApplications,
+        uint nServices,
+        string[]? rgsServiceNames);
+
+    [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
+    private static extern int RmGetList(
+        uint pSessionHandle,
+        out uint pnProcInfoNeeded,
+        ref uint pnProcInfo,
+        [In, Out] RmProcessInfo[]? rgAffectedApps,
+        ref uint lpdwRebootReasons);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Luid
+    {
+        public uint LowPart;
+        public int HighPart;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct TokenPrivileges
+    {
+        public uint PrivilegeCount;
+        public Luid Luid;
+        public uint Attributes;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     private struct SystemHandleTableEntryInfo
     {
         public nint Object;
@@ -64,141 +128,400 @@ public sealed class HandleService
         public uint Reserved;
     }
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct SystemHandleInformationEx
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FileTime
     {
-        public nuint HandleCount;
-        public nuint Reserved;
-        public SystemHandleTableEntryInfo Handles;
+        public uint DwLowDateTime;
+        public uint DwHighDateTime;
     }
 
-    /// <summary>
-    /// Object type indices for file-like handles. 28 = File on Windows 10/11; may vary on older versions.
-    /// </summary>
-    private static readonly ushort[] FileObjectTypeIndices = [28, 27, 29, 30, 31];
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RmUniqueProcess
+    {
+        public uint DwProcessId;
+        public FileTime ProcessStartTime;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct RmProcessInfo
+    {
+        public RmUniqueProcess Process;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)]
+        public string StrAppName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)]
+        public string StrServiceShortName;
+        public uint AppType;
+        public uint AppStatus;
+        public uint TsSessionId;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool BRestartable;
+    }
 
     /// <summary>
     /// Finds all processes that have handles open to the given file or directory path.
     /// </summary>
-    /// <param name="targetPath">Full path to a file or directory (e.g. C:\path\to\file.txt).</param>
-    /// <param name="comprehensiveSearch">If true, tries all handle types (slower but works across Windows versions).</param>
-    /// <param name="cancellationToken">Optional cancellation token.</param>
-    /// <returns>List of handle information for processes locking the path.</returns>
-    public async Task<IReadOnlyList<HandleInfo>> FindHandlesForPathAsync(
+    public Task<IReadOnlyList<HandleInfo>> FindHandlesForPathAsync(
         string targetPath,
         bool comprehensiveSearch = false,
         CancellationToken cancellationToken = default)
+    {
+        return Task.Run(
+            () => FindHandlesForPath(targetPath, comprehensiveSearch, cancellationToken),
+            cancellationToken);
+    }
+
+    private IReadOnlyList<HandleInfo> FindHandlesForPath(
+        string targetPath,
+        bool comprehensiveSearch,
+        CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(targetPath))
         {
             return [];
         }
 
-        var normalizedTarget = NormalizePath(targetPath.Trim());
-        var results = new List<HandleInfo>();
+        TryEnableDebugPrivilege();
+        string normalizedTarget = NormalizePath(targetPath.Trim());
 
-        var bufferSize = 0x10000; // 64 KB initial
-        nint buffer = nint.Zero;
+        // Fast path: Restart Manager knows which apps hold a specific file open.
+        if (!comprehensiveSearch && File.Exists(targetPath))
+        {
+            var fromRm = TryFindViaRestartManager(normalizedTarget, targetPath.Trim());
+            if (fromRm.Count > 0)
+            {
+                return fromRm;
+            }
+        }
+
+        return FindViaHandleTable(normalizedTarget, comprehensiveSearch, cancellationToken);
+    }
+
+    private static IReadOnlyList<HandleInfo> TryFindViaRestartManager(string normalizedTarget, string originalPath)
+    {
+        string sessionKey = Guid.NewGuid().ToString();
+        int rc = RmStartSession(out uint session, 0, sessionKey);
+        if (rc != 0)
+        {
+            return [];
+        }
 
         try
         {
-            while (true)
+            string full = Path.GetFullPath(originalPath);
+            rc = RmRegisterResources(session, 1, [full], 0, nint.Zero, 0, null);
+            if (rc != 0)
             {
-                buffer = Marshal.AllocHGlobal(bufferSize);
-                var status = NtQuerySystemInformation(SystemExtendedHandleInformation, buffer, bufferSize, out var returnLength);
-
-                if (status == 0)
-                {
-                    break;
-                }
-
-                Marshal.FreeHGlobal(buffer);
-                buffer = nint.Zero;
-
-                if (status == unchecked((int)STATUS_INFO_LENGTH_MISMATCH))
-                {
-                    bufferSize = Math.Max(bufferSize, returnLength) + 0x1000;
-                    continue;
-                }
-
                 return [];
             }
 
-            var handleCount = Marshal.ReadInt64(buffer);
-            var baseOffset = IntPtr.Size == 8 ? 16 : 12; // Header size varies by architecture
-            var entrySize = Marshal.SizeOf<SystemHandleTableEntryInfo>();
-
-            for (var i = 0; i < handleCount && i < 100000; i++)
+            uint needed = 0;
+            uint count = 0;
+            uint rebootReasons = 0;
+            rc = RmGetList(session, out needed, ref count, null, ref rebootReasons);
+            if (rc != ErrorMoreData && rc != 0)
             {
-                cancellationToken.ThrowIfCancellationRequested();
+                return [];
+            }
 
-                var entryOffset = buffer + baseOffset + (i * entrySize);
-                var entry = Marshal.PtrToStructure<SystemHandleTableEntryInfo>(entryOffset);
+            if (needed == 0)
+            {
+                return [];
+            }
 
-                // Filter by object type: 28 = File on Windows 10/11; comprehensive mode tries all
-                if (!comprehensiveSearch && !FileObjectTypeIndices.Contains(entry.ObjectTypeIndex))
+            var infos = new RmProcessInfo[needed];
+            count = needed;
+            rc = RmGetList(session, out needed, ref count, infos, ref rebootReasons);
+            if (rc != 0)
+            {
+                return [];
+            }
+
+            var results = new List<HandleInfo>();
+            var seen = new HashSet<int>();
+            for (int i = 0; i < count; i++)
+            {
+                int pid = (int)infos[i].Process.DwProcessId;
+                if (pid <= 0 || !seen.Add(pid))
                 {
                     continue;
                 }
 
-                var processId = (int)entry.UniqueProcessId;
-                var handleValue = entry.HandleValue;
+                string name = string.IsNullOrWhiteSpace(infos[i].StrAppName)
+                    ? GetProcessName(pid)
+                    : infos[i].StrAppName.Trim();
 
-                var path = await Task.Run(() => TryGetPathForHandle(processId, handleValue), cancellationToken);
-                if (string.IsNullOrEmpty(path))
-                {
-                    continue;
-                }
-
-                var normalizedPath = NormalizePath(path);
-                if (!PathMatches(normalizedTarget, normalizedPath))
-                {
-                    continue;
-                }
-
-                var processName = GetProcessName(processId);
                 results.Add(new HandleInfo
                 {
-                    ProcessId = processId,
-                    ProcessName = processName,
-                    HandleValue = handleValue,
-                    ObjectTypeIndex = entry.ObjectTypeIndex,
-                    Path = path,
-                    GrantedAccess = entry.GrantedAccess
+                    ProcessId = pid,
+                    ProcessName = name,
+                    HandleValue = 0,
+                    ObjectTypeIndex = 0,
+                    Path = Path.GetFullPath(originalPath),
+                    GrantedAccess = 0
                 });
             }
+
+            // Ensure the normalized path matches what the UI searched for.
+            return results
+                .Where(r => PathMatches(normalizedTarget, NormalizePath(r.Path)))
+                .OrderBy(r => r.ProcessName, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(r => r.ProcessId)
+                .ToList();
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warning("Restart Manager query failed; falling back to handle table.", ex, nameof(HandleService));
+            return [];
         }
         finally
         {
-            if (buffer != nint.Zero)
-            {
-                Marshal.FreeHGlobal(buffer);
-            }
+            RmEndSession(session);
         }
-
-        // Fallback: if no results with type filter, retry with comprehensive search (different Windows versions)
-        if (results.Count == 0 && !comprehensiveSearch)
-        {
-            return await FindHandlesForPathAsync(targetPath, comprehensiveSearch: true, cancellationToken);
-        }
-
-        return results;
     }
 
-    private static string? TryGetPathForHandle(int processId, nuint handleValue)
+    private IReadOnlyList<HandleInfo> FindViaHandleTable(
+        string normalizedTarget,
+        bool comprehensiveSearch,
+        CancellationToken cancellationToken)
     {
-        nint processHandle = nint.Zero;
-        nint duplicateHandle = nint.Zero;
+        string probePath = Path.Combine(Path.GetTempPath(), "handlefinder-type-" + Guid.NewGuid().ToString("N") + ".tmp");
+        using var probeStream = new FileStream(
+            probePath,
+            FileMode.CreateNew,
+            FileAccess.ReadWrite,
+            FileShare.ReadWrite,
+            bufferSize: 1,
+            FileOptions.DeleteOnClose);
+        nuint probeHandle = (nuint)probeStream.SafeFileHandle.DangerousGetHandle();
+        int probePid = Environment.ProcessId;
+
+        nint buffer = QuerySystemHandleBuffer();
+        if (buffer == nint.Zero)
+        {
+            return [];
+        }
 
         try
         {
-            processHandle = OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION, false, processId);
-            if (processHandle == nint.Zero)
+            long handleCount = Marshal.ReadInt64(buffer);
+            int baseOffset = IntPtr.Size == 8 ? 16 : 12;
+            int entrySize = Marshal.SizeOf<SystemHandleTableEntryInfo>();
+            long limit = Math.Min(handleCount, 500_000);
+
+            ushort? fileType = null;
+            for (long i = 0; i < limit; i++)
             {
-                return null;
+                cancellationToken.ThrowIfCancellationRequested();
+                var entry = Marshal.PtrToStructure<SystemHandleTableEntryInfo>(
+                    buffer + baseOffset + (nint)(i * entrySize));
+                if ((int)entry.UniqueProcessId == probePid && entry.HandleValue == probeHandle)
+                {
+                    fileType = entry.ObjectTypeIndex;
+                    break;
+                }
             }
 
-            var status = NtDuplicateObject(
+            HashSet<ushort>? typeFilter = null;
+            if (!comprehensiveSearch)
+            {
+                typeFilter = fileType is ushort discovered
+                    ? new HashSet<ushort> { discovered }
+                    : new HashSet<ushort>(FallbackFileObjectTypeIndices);
+            }
+
+            var byProcess = new Dictionary<int, List<SystemHandleTableEntryInfo>>();
+            for (long i = 0; i < limit; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var entry = Marshal.PtrToStructure<SystemHandleTableEntryInfo>(
+                    buffer + baseOffset + (nint)(i * entrySize));
+                int processId = (int)entry.UniqueProcessId;
+                if (processId <= 0)
+                {
+                    continue;
+                }
+
+                if (typeFilter != null && !typeFilter.Contains(entry.ObjectTypeIndex))
+                {
+                    continue;
+                }
+
+                if (!byProcess.TryGetValue(processId, out var entries))
+                {
+                    entries = [];
+                    byProcess[processId] = entries;
+                }
+
+                entries.Add(entry);
+            }
+
+            var results = new List<HandleInfo>();
+            foreach (var pair in byProcess)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                nint processHandle = OpenProcess(
+                    PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION,
+                    false,
+                    pair.Key);
+                if (processHandle == nint.Zero)
+                {
+                    continue;
+                }
+
+                try
+                {
+                    string? processName = null;
+                    foreach (var entry in pair.Value)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        string? path = TryGetPathForHandleTimed(processHandle, entry.HandleValue);
+                        if (string.IsNullOrEmpty(path))
+                        {
+                            continue;
+                        }
+
+                        if (!PathMatches(normalizedTarget, NormalizePath(path)))
+                        {
+                            continue;
+                        }
+
+                        processName ??= GetProcessName(pair.Key);
+                        results.Add(new HandleInfo
+                        {
+                            ProcessId = pair.Key,
+                            ProcessName = processName,
+                            HandleValue = entry.HandleValue,
+                            ObjectTypeIndex = entry.ObjectTypeIndex,
+                            Path = path,
+                            GrantedAccess = entry.GrantedAccess
+                        });
+                    }
+                }
+                finally
+                {
+                    CloseHandle(processHandle);
+                }
+            }
+
+            var matched = results
+                .OrderBy(h => h.ProcessName, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(h => h.ProcessId)
+                .ThenBy(h => h.Path, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            if (matched.Count == 0 && !comprehensiveSearch)
+            {
+                return FindViaHandleTable(normalizedTarget, comprehensiveSearch: true, cancellationToken);
+            }
+
+            return matched;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
+    }
+
+    private static nint QuerySystemHandleBuffer()
+    {
+        int bufferSize = 0x40000;
+        while (true)
+        {
+            nint buffer = Marshal.AllocHGlobal(bufferSize);
+            int status = NtQuerySystemInformation(
+                SystemExtendedHandleInformation,
+                buffer,
+                bufferSize,
+                out int returnLength);
+            if (status == 0)
+            {
+                return buffer;
+            }
+
+            Marshal.FreeHGlobal(buffer);
+            if (status == unchecked((int)STATUS_INFO_LENGTH_MISMATCH))
+            {
+                bufferSize = Math.Max(bufferSize * 2, returnLength + 0x10000);
+                if (bufferSize > 512 * 1024 * 1024)
+                {
+                    return nint.Zero;
+                }
+
+                continue;
+            }
+
+            return nint.Zero;
+        }
+    }
+
+    private static void TryEnableDebugPrivilege()
+    {
+        lock (PrivilegeLock)
+        {
+            if (_triedEnableDebugPrivilege)
+            {
+                return;
+            }
+
+            _triedEnableDebugPrivilege = true;
+            try
+            {
+                if (!new WindowsPrincipal(WindowsIdentity.GetCurrent())
+                        .IsInRole(WindowsBuiltInRole.Administrator))
+                {
+                    return;
+                }
+
+                if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, out nint token))
+                {
+                    return;
+                }
+
+                try
+                {
+                    if (!LookupPrivilegeValue(null, "SeDebugPrivilege", out Luid luid))
+                    {
+                        return;
+                    }
+
+                    var tp = new TokenPrivileges
+                    {
+                        PrivilegeCount = 1,
+                        Luid = luid,
+                        Attributes = SE_PRIVILEGE_ENABLED
+                    };
+                    AdjustTokenPrivileges(token, false, ref tp, 0, nint.Zero, nint.Zero);
+                }
+                finally
+                {
+                    CloseHandle(token);
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warning("Failed to enable SeDebugPrivilege.", ex, nameof(HandleService));
+            }
+        }
+    }
+
+    private static string? TryGetPathForHandleTimed(nint processHandle, nuint handleValue)
+    {
+        string? result = null;
+        var thread = new Thread(() => result = TryGetPathForHandle(processHandle, handleValue))
+        {
+            IsBackground = true,
+            Name = "HandleFinder.PathLookup"
+        };
+        thread.Start();
+        return thread.Join(PathLookupTimeoutMs) ? result : null;
+    }
+
+    private static string? TryGetPathForHandle(nint processHandle, nuint handleValue)
+    {
+        nint duplicateHandle = nint.Zero;
+        try
+        {
+            int status = NtDuplicateObject(
                 processHandle,
                 (nint)handleValue,
                 GetCurrentProcess(),
@@ -213,16 +536,16 @@ public sealed class HandleService
             }
 
             var sb = new StringBuilder(512);
-            var len = GetFinalPathNameByHandleW(duplicateHandle, sb, sb.Capacity, FILE_NAME_NORMALIZED);
+            int len = GetFinalPathNameByHandleW(duplicateHandle, sb, sb.Capacity, FILE_NAME_NORMALIZED);
             if (len <= 0)
             {
                 return null;
             }
 
-            if (len > sb.Capacity)
+            if (len >= sb.Capacity)
             {
-                sb.Capacity = len;
-                len = GetFinalPathNameByHandleW(duplicateHandle, sb, len, FILE_NAME_NORMALIZED);
+                sb.EnsureCapacity(len + 1);
+                len = GetFinalPathNameByHandleW(duplicateHandle, sb, sb.Capacity, FILE_NAME_NORMALIZED);
             }
 
             if (len <= 0)
@@ -230,15 +553,14 @@ public sealed class HandleService
                 return null;
             }
 
-            var path = sb.ToString();
-            // Strip \??\ or \\?\ prefix
+            string path = sb.ToString(0, len);
             if (path.StartsWith(@"\??\", StringComparison.Ordinal))
             {
                 path = path[4..];
             }
             else if (path.StartsWith(@"\\?\UNC\", StringComparison.Ordinal))
             {
-                path = @"\\" + path[7..];
+                path = @"\\" + path[8..];
             }
             else if (path.StartsWith(@"\\?\", StringComparison.Ordinal))
             {
@@ -256,11 +578,6 @@ public sealed class HandleService
             if (duplicateHandle != nint.Zero)
             {
                 CloseHandle(duplicateHandle);
-            }
-
-            if (processHandle != nint.Zero)
-            {
-                CloseHandle(processHandle);
             }
         }
     }
@@ -282,17 +599,14 @@ public sealed class HandleService
     /// <summary>
     /// Returns true if <paramref name="handlePath"/> is the same as <paramref name="target"/>
     /// or is a child path when <paramref name="target"/> is treated as a directory prefix.
-    /// Both arguments should already be normalized via <see cref="NormalizePath"/>.
     /// </summary>
     public static bool PathMatches(string target, string handlePath)
     {
-        // Exact match
         if (target.Equals(handlePath, StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }
 
-        // Target is a directory - match if handle path is inside it
         if (handlePath.StartsWith(target + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
         {
             return true;
@@ -310,7 +624,7 @@ public sealed class HandleService
     {
         try
         {
-            var process = Process.GetProcessById(processId);
+            using var process = Process.GetProcessById(processId);
             return process.ProcessName;
         }
         catch
@@ -321,11 +635,15 @@ public sealed class HandleService
 
     /// <summary>
     /// Attempts to close a handle in another process without terminating it.
-    /// Uses NtDuplicateObject with DUPLICATE_CLOSE_SOURCE. May not work on all Windows versions
-    /// or for protected processes.
     /// </summary>
     public static bool TryCloseHandle(int processId, nuint handleValue)
     {
+        if (handleValue == 0)
+        {
+            return false;
+        }
+
+        TryEnableDebugPrivilege();
         nint processHandle = nint.Zero;
         try
         {
@@ -335,11 +653,11 @@ public sealed class HandleService
                 return false;
             }
 
-            var status = NtDuplicateObject(
+            int status = NtDuplicateObject(
                 processHandle,
                 (nint)handleValue,
                 nint.Zero,
-                out var dummyHandle,
+                out _,
                 0,
                 0,
                 DUPLICATE_CLOSE_SOURCE);
@@ -360,9 +678,7 @@ public sealed class HandleService
         }
     }
 
-    /// <summary>
-    /// Attempts to terminate a process by ID. Use with caution.
-    /// </summary>
+    /// <summary>Attempts to terminate a process by ID. Use with caution.</summary>
     public static bool TryTerminateProcess(int processId)
     {
         try
@@ -377,4 +693,5 @@ public sealed class HandleService
             return false;
         }
     }
+
 }

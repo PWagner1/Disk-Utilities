@@ -200,7 +200,9 @@ public sealed partial class MainWindow : Window
             SelectAllCheck.IsChecked = true;
             ExportButton.IsEnabled = _files.Count > 0;
             StatusText.Text = _files.Count == 0
-                ? $"{ModeCompleteLabel(mode)} No candidates found."
+                ? mode == "recycle"
+                    ? $"{ModeCompleteLabel(mode)} No $I/$R items on {_selectedDrive}. Explorer’s Recycle Bin spans all volumes — select the drive where the files were deleted."
+                    : $"{ModeCompleteLabel(mode)} No candidates found."
                 : $"{ModeCompleteLabel(mode)} Found {_files.Count} candidate(s). Source column shows Carve vs Recycle Bin vs MFT.";
         }
         catch (OperationCanceledException)

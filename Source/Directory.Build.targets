@@ -13,4 +13,30 @@
     <TargetPath>$(TargetDir)$(TargetFileName)</TargetPath>
     <ProjectPriFullPath Condition="'$(ProjectPriFileName)' != ''">$(TargetDir)$(ProjectPriFileName)</ProjectPriFullPath>
   </PropertyGroup>
+
+  <!--
+    WinUI's XAML compiler looks up vcmeta.dll under $(VsInstallRoot)\VC\Tools\MSVC.
+    These apps are C#. If Visual Studio is installed without the C++ workload, that folder
+    is missing and GetLatestMSVCVersion throws DirectoryNotFoundException, which fails
+    design-time builds. Skip the lookup when the folder is not there.
+  -->
+  <Target Name="GetVCInstallPath" Condition="'$(VCInstallPath32)' == '' and '$(VCInstallPath64)' == ''">
+    <PropertyGroup>
+      <_MsvcToolsDir>$(VsInstallRoot)\VC\Tools\MSVC</_MsvcToolsDir>
+    </PropertyGroup>
+    <GetLatestMSVCVersion
+        MSVCDirectoryPath="$(_MsvcToolsDir)"
+        Condition="'$(VCToolsInstallDir)' == '' and Exists('$(_MsvcToolsDir)')">
+      <Output TaskParameter="LatestMSVCVersion" PropertyName="LatestMSVCVersion" />
+    </GetLatestMSVCVersion>
+    <PropertyGroup Condition="'$(VCToolsInstallDir)' == '' and '$(LatestMSVCVersion)' != ''">
+      <VCToolsInstallDir>$(VsInstallRoot)\VC\Tools\MSVC\$(LatestMSVCVersion)\</VCToolsInstallDir>
+    </PropertyGroup>
+    <PropertyGroup Condition="'$(VCToolsInstallDir)' != '' and Exists('$(VCToolsInstallDir)')">
+      <_VCInstallPathHostArchitecture Condition="'$(PROCESSOR_ARCHITECTURE)' == 'x86'">X86</_VCInstallPathHostArchitecture>
+      <_VCInstallPathHostArchitecture Condition="'$(PROCESSOR_ARCHITECTURE)' != 'x86'">X64</_VCInstallPathHostArchitecture>
+      <VCInstallPath32>$(VCToolsInstallDir)bin\Host$(_VCInstallPathHostArchitecture)\x86\vcmeta.dll</VCInstallPath32>
+      <VCInstallPath64>$(VCToolsInstallDir)bin\Host$(_VCInstallPathHostArchitecture)\x64\vcmeta.dll</VCInstallPath64>
+    </PropertyGroup>
+  </Target>
 </Project>
