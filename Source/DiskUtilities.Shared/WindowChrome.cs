@@ -24,6 +24,7 @@ public static class WindowChrome
     /// <summary>Extends content into the title bar and optionally sets the drag region element.</summary>
     public static void TryExtendTitleBar(Window window, UIElement? titleBar = null)
     {
+        TrySetWindowIcon(window);
         try
         {
             window.ExtendsContentIntoTitleBar = true;
@@ -35,6 +36,27 @@ public static class WindowChrome
         catch
         {
             // Fall back to default title bar
+        }
+    }
+
+    /// <summary>Sets the window icon from <c>Assets\App.ico</c> beside the executable. No-op when the file is absent.</summary>
+    public static void TrySetWindowIcon(Window window)
+    {
+        try
+        {
+            string path = Path.Combine(AppContext.BaseDirectory, "Assets", "App.ico");
+            if (!File.Exists(path))
+            {
+                return;
+            }
+
+            IntPtr hwnd = WindowNative.GetWindowHandle(window);
+            WindowId windowId = Win32Interop.GetWindowIdFromWindow(hwnd);
+            AppWindow.GetFromWindowId(windowId).SetIcon(path);
+        }
+        catch
+        {
+            // Explorer still uses the icon embedded in the executable.
         }
     }
 

@@ -6,20 +6,35 @@ namespace DiskHealth.Services;
 /// </summary>
 public static class RecycleBinRecovery
 {
+    /// <summary>
+    /// Builds the volume <c>$Recycle.Bin</c> path for a drive letter (e.g. <c>Z:</c> → <c>Z:\$Recycle.Bin</c>).
+    /// The drive colon is required; <c>Z\$Recycle.Bin</c> would be treated as a relative path.
+    /// </summary>
+    public static string GetRecycleBinRoot(string driveLetter)
+    {
+        string letter = driveLetter.Trim().TrimEnd('\\', '/').TrimEnd(':').ToUpperInvariant();
+        if (letter.Length != 1 || letter[0] is < 'A' or > 'Z')
+        {
+            throw new ArgumentException("Expected a drive letter such as C or C:.", nameof(driveLetter));
+        }
+
+        return letter + ":" + Path.DirectorySeparatorChar + "$Recycle.Bin";
+    }
+
     /// <summary>Lists recoverable Recycle Bin items on the given drive letter.</summary>
     public static async Task<IReadOnlyList<RecoverableFileInfo>> ScanAsync(
         string driveLetter,
         CancellationToken ct = default)
     {
-        driveLetter = driveLetter.Trim().TrimEnd(':').ToUpperInvariant();
-        string root = driveLetter + Path.DirectorySeparatorChar;
-        string recycleRoot = Path.Combine(root, "$Recycle.Bin");
+        string recycleRoot = GetRecycleBinRoot(driveLetter);
+        string letter = driveLetter.Trim().TrimEnd('\\', '/').TrimEnd(':').ToUpperInvariant();
 
         return await Task.Run(() =>
         {
             var results = new List<RecoverableFileInfo>();
             if (!Directory.Exists(recycleRoot))
             {
+                AppLog.Info($"No $Recycle.Bin folder at {recycleRoot}.", source: nameof(RecycleBinRecovery));
                 return (IReadOnlyList<RecoverableFileInfo>)results;
             }
 
@@ -30,7 +45,7 @@ public static class RecycleBinRecovery
             }
             catch (Exception ex)
             {
-                AppLog.Warning($"Cannot enumerate $Recycle.Bin on {driveLetter}:.", ex, nameof(RecycleBinRecovery));
+                AppLog.Warning($"Cannot enumerate $Recycle.Bin on {letter}:.", ex, nameof(RecycleBinRecovery));
                 return results;
             }
 
@@ -63,24 +78,10 @@ public static class RecycleBinRecovery
                             continue;
                         }
 
-                        string rName = "$R" + fileName[2..];
-                        string rPath = Path.Combine(sidDir, rName);
-                        if (!File.Exists(rPath))
+                        string? rPath = ResolveRecyclePayloadPath(sidDir, fileName);
+                        if (rPath == null)
                         {
-                            string stem = Path.GetFileNameWithoutExtension(fileName);
-                            if (stem.Length > 2)
-                            {
-                                string? alt = Directory.EnumerateFiles(sidDir, "$R" + stem[2..] + ".*").FirstOrDefault();
-                                if (alt != null)
-                                {
-                                    rPath = alt;
-                                }
-                            }
-
-                            if (!File.Exists(rPath))
-                            {
-                                continue;
-                            }
+                            continue;
                         }
 
                         string originalName = Path.GetFileName(meta.OriginalPath);
@@ -90,7 +91,12 @@ public static class RecycleBinRecovery
                         }
 
                         string ext = Path.GetExtension(originalName);
-                        long size = meta.FileSize > 0 ? meta.FileSize : new FileInfo(rPath).Length;
+                        long size = meta.FileSize;
+                        if (size <= 0 && File.Exists(rPath))
+                        {
+                            size = new FileInfo(rPath).Length;
+                        }
+
                         results.Add(new RecoverableFileInfo
                         {
                             DisplayName = originalName,
@@ -149,6 +155,29 @@ public static class RecycleBinRecovery
             }
         }, ct).ConfigureAwait(false);
         return done;
+    }
+
+    /// <summary>Resolves the <c>$R…</c> file or folder that pairs with a <c>$I…</c> metadata name.</summary>
+    private static string? ResolveRecyclePayloadPath(string sidDir, string iFileName)
+    {
+        string rName = "$R" + iFileName[2..];
+        string rPath = Path.Combine(sidDir, rName);
+        if (File.Exists(rPath) || Directory.Exists(rPath))
+        {
+            return rPath;
+        }
+
+        string stem = Path.GetFileNameWithoutExtension(iFileName);
+        if (stem.Length > 2)
+        {
+            string? alt = Directory.EnumerateFileSystemEntries(sidDir, "$R" + stem[2..] + ".*").FirstOrDefault();
+            if (alt != null && (File.Exists(alt) || Directory.Exists(alt)))
+            {
+                return alt;
+            }
+        }
+
+        return null;
     }
 
     /// <summary>Parses a $I metadata file (Vista+ format). Exposed for unit tests.</summary>

@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/) where ver
 
 ### Added
 
+- **App icons:** distinct icons for SuiteLauncher, DiskEraser, DiskHealth, DiskSeer, DriveStat, and HandleFinder (Explorer, taskbar, and window)
 - **Localization / a11y seed:** `SuiteResources` (en.json), `AccessibilityUi`, SuiteLauncher AccessKeys + AutomationProperties; [`docs/ACCESSIBILITY.md`](docs/ACCESSIBILITY.md)
 - **Distribution:** `packaging/` winget + Scoop + Chocolatey skeletons, optional Inno script, `New-ManifestsFromTag.ps1`; release workflow emits `SHA256SUMS.txt` (MSIX deferred)
 - **Explorer menus:** SuiteLauncher installs per-user HKCU verbs — “What has this locked?” (HandleFinder `--gui`) and “Analyze disk usage” (DriveStat `--path`); `--install-shell` / `--uninstall-shell`
@@ -47,6 +48,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/) where ver
 ### Fixed
 
 - **Suite launch:** each WinUI app builds into its own folder (`bin\<platform>\<config>\<tfm>\<App>\`) so `App.xbf`, `MainWindow.xbf`, and `resources.pri` are not overwritten by the next project. SuiteLauncher starts sibling folders.
+- **DiskSeer:** the read-only switch no longer crashes startup. Turning it on while the window loads ran before the write menu existed.
+- **DiskHealth:** Recycle Bin scan used a relative path (`Z\$Recycle.Bin` instead of `Z:\$Recycle.Bin`), so listings were always empty; drive-root path is fixed.
+- **HandleFinder:** file search now uses the Windows Restart Manager API first (fast “who has this file open?”). Full handle-table scan remains for folders/drives, with timed path lookups and `SeDebugPrivilege` when elevated.
+- **Build:** XAML design-time builds no longer fail when Visual Studio is installed without the C++ workload (`GetLatestMSVCVersion` / missing `VC\Tools\MSVC`)
 - **DiskEraser:** `NormalizeLetter` now treats `C:\` / `C/` as the protected system volume (previously appended a stray `:`)
 
 ### Changed

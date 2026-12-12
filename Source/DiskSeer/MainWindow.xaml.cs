@@ -237,6 +237,16 @@ public sealed partial class MainWindow : Window
 
     private void UpdateWriteMenuState()
     {
+        // IsOn is applied while the window XAML is still loading, before the context-menu items exist.
+        if (ReadOnlyToggle == null
+            || CopyFromLocalMenuItem == null
+            || NewFolderMenuItem == null
+            || RenameMenuItem == null
+            || DeleteMenuItem == null)
+        {
+            return;
+        }
+
         bool allowWrites = _driveService.CanAttemptWrites && !ReadOnlyToggle.IsOn;
         // When no partition open yet, gate by toggle + FS type.
         if (_selectedPartition != null && !_driveService.CanAttemptWrites)

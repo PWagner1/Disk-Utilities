@@ -22,6 +22,15 @@ public class UndeleteTests
     }
 
     [Fact]
+    public void RecycleBin_RootPath_IncludesDriveColon()
+    {
+        // "Z\$Recycle.Bin" is relative; the API must use "Z:\$Recycle.Bin".
+        Assert.Equal(@"Z:\$Recycle.Bin", RecycleBinRecovery.GetRecycleBinRoot("Z:"));
+        Assert.Equal(@"C:\$Recycle.Bin", RecycleBinRecovery.GetRecycleBinRoot("c"));
+        Assert.Equal(@"A:\$Recycle.Bin", RecycleBinRecovery.GetRecycleBinRoot("A:\\"));
+    }
+
+    [Fact]
     public void Mft_ParseDataRuns_RelativeLcn()
     {
         // length 1 byte = 0x10 clusters, offset 1 byte = +0x20 → LCN 0x20

@@ -28,6 +28,7 @@ public sealed class HandleInfo
     /// <summary>Friendly object type label for filtering/display.</summary>
     public string ObjectTypeName => ObjectTypeIndex switch
     {
+        0 when HandleValue == 0 => "File (RM)",
         28 => "File",
         _ => $"Type {ObjectTypeIndex}"
     };
