@@ -15,7 +15,7 @@
     <!-- Central package versions (reference via $(PropertyName) in PackageReference) -->
     <WindowsAppSdkVersion>2.7.0</WindowsAppSdkVersion>
     <WindowsSdkBuildToolsVersion>10.0.28000.3231</WindowsSdkBuildToolsVersion>
-    <SystemManagementVersion>11.0.0</SystemManagementVersion>
+    <SystemManagementVersion>11.0.1</SystemManagementVersion>
     <DiscUtilsVersion>0.16.13</DiscUtilsVersion>
   </PropertyGroup>
 
