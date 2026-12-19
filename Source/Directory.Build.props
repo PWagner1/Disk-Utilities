@@ -13,7 +13,7 @@
     <UseWindowsAppSDK>true</UseWindowsAppSDK>
 
     <!-- Central package versions (reference via $(PropertyName) in PackageReference) -->
-    <WindowsAppSdkVersion>2.7.0</WindowsAppSdkVersion>
+    <WindowsAppSdkVersion>2.7.2</WindowsAppSdkVersion>
     <WindowsSdkBuildToolsVersion>10.0.28000.3231</WindowsSdkBuildToolsVersion>
     <SystemManagementVersion>11.0.1</SystemManagementVersion>
     <DiscUtilsVersion>0.16.13</DiscUtilsVersion>
